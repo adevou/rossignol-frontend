@@ -1,0 +1,22 @@
+{
+  "name": "Rossignol Karaoke",
+  "short_name": "Rossignol",
+  "description": "Réservez votre salle de karaoké privative à Lomé, Togo",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#1a1a4e",
+  "icons": [
+    {
+      "src": "/favicon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    }
+  ]
+}

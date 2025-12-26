@@ -1,0 +1,60 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 0 0% 100%;
+    --foreground: 240 53% 20%;
+    --card: 0 0% 100%;
+    --card-foreground: 240 53% 20%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 240 53% 20%;
+    /* Bleu nuit #1a1a4e */
+    --primary: 240 53% 20%;
+    --primary-foreground: 0 0% 100%;
+    /* Violet #6b4de6 */
+    --secondary: 253 75% 60%;
+    --secondary-foreground: 0 0% 100%;
+    --muted: 240 10% 96%;
+    --muted-foreground: 240 10% 40%;
+    /* Magenta #e91e8c */
+    --accent: 326 83% 52%;
+    --accent-foreground: 0 0% 100%;
+    --destructive: 0 84.2% 60.2%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 240 10% 90%;
+    --input: 240 10% 90%;
+    --ring: 253 75% 60%;
+    --radius: 0.5rem;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+}
+
+/* Custom styles - Rossignol Brand */
+.gradient-bg {
+  background: linear-gradient(135deg, #1a1a4e 0%, #6b4de6 50%, #e91e8c 100%);
+}
+
+.gradient-text {
+  background: linear-gradient(135deg, #1a1a4e 0%, #6b4de6 50%, #e91e8c 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+
+.gradient-border {
+  border-image: linear-gradient(135deg, #1a1a4e, #6b4de6, #e91e8c) 1;
+}
+
+.card-hover {
+  @apply transition-all duration-300 hover:shadow-xl hover:-translate-y-1;
+}
