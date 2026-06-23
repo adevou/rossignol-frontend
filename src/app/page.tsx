@@ -7,7 +7,7 @@ import { Footer } from "@/components/footer";
 import { SalleCard } from "@/components/salle-card";
 import { Button } from "@/components/ui/button";
 import { getSalles } from "@/lib/api";
-import { Music, Calendar, Users, Star, Phone } from "lucide-react";
+import { Music, Calendar, Users, Star, Phone, MessageCircle } from "lucide-react";
 import Link from "next/link";
 
 export default function HomePage() {
@@ -71,6 +71,17 @@ export default function HomePage() {
                 <div className="flex flex-col sm:flex-row gap-4 mb-8">
                   <Button asChild size="lg" className="bg-accent hover:bg-accent/90 text-white text-lg px-8 py-6">
                     <Link href="/reservation">Réserver maintenant</Link>
+                  </Button>
+                  <Button
+                    asChild
+                    size="lg"
+                    variant="outline"
+                    className="bg-white/10 border-white/30 text-white hover:bg-white/20 text-lg px-8 py-6"
+                  >
+                    <Link href="/reservation/whatsapp" className="flex items-center gap-2">
+                      <MessageCircle className="h-5 w-5" />
+                      Réserver via WhatsApp
+                    </Link>
                   </Button>
                   <Button
                     asChild

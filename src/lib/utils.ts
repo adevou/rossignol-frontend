@@ -5,6 +5,14 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
+export function salleImageSrc(
+  imageBase64: string | null | undefined,
+  mimetype?: string | null
+): string | null {
+  if (!imageBase64) return null;
+  return `data:${mimetype || "image/jpeg"};base64,${imageBase64}`;
+}
+
 export function formatPrice(price: number): string {
   return new Intl.NumberFormat("fr-FR").format(price) + " FCFA";
 }
@@ -45,21 +53,17 @@ export function floatToTime(value: number): string {
 }
 
 export function parsePhoneNumber(phone: string): string {
-  // Nettoyer le numéro
-  let cleaned = phone.replace(/\s+/g, "").replace(/-/g, "");
-
-  // Ajouter le préfixe +228 si nécessaire
-  if (!cleaned.startsWith("+")) {
-    if (cleaned.startsWith("228")) {
-      cleaned = "+" + cleaned;
-    } else if (cleaned.startsWith("00228")) {
-      cleaned = "+" + cleaned.slice(2);
-    } else {
-      cleaned = "+228" + cleaned;
-    }
+  const cleaned = phone.replace(/[\s\-.()]/g, "");
+  if (cleaned.startsWith("+")) {
+    return cleaned;
   }
-
-  return cleaned;
+  if (cleaned.startsWith("00")) {
+    return `+${cleaned.slice(2)}`;
+  }
+  if (cleaned.startsWith("228")) {
+    return `+${cleaned}`;
+  }
+  return `+228${cleaned.replace(/^0+/, "")}`;
 }
 
 export function validateEmail(email: string): boolean {
@@ -69,7 +73,13 @@ export function validateEmail(email: string): boolean {
 
 export function validatePhone(phone: string): boolean {
   const cleaned = parsePhoneNumber(phone);
-  // Format: +228 suivi de 8 chiffres
-  const phoneRegex = /^\+228[0-9]{8}$/;
-  return phoneRegex.test(cleaned);
+  return /^\+[1-9]\d{7,14}$/.test(cleaned);
+}
+
+export function formatPhoneDisplay(phone: string): string {
+  const cleaned = parsePhoneNumber(phone);
+  const match = cleaned.match(/^(\+\d{1,3})(\d+)$/);
+  if (!match) return phone;
+  const [, dial, rest] = match;
+  return `${dial} ${rest.replace(/(\d{2})(?=\d)/g, "$1 ").trim()}`;
 }

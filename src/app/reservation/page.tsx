@@ -1,12 +1,13 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo, useRef, useCallback } from "react";
+import Link from "next/link";
 import { useSearchParams, useRouter } from "next/navigation";
-import { useQuery, useMutation } from "@tanstack/react-query";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import * as z from "zod";
-import { format, addDays, addHours, setHours, setMinutes } from "date-fns";
+import { format, addDays, addHours, setHours, setMinutes, startOfDay } from "date-fns";
 import { fr } from "date-fns/locale";
 import {
   CalendarIcon,
@@ -23,6 +24,8 @@ import {
   User,
   Mic,
   CreditCard,
+  Radio,
+  MessageCircle,
 } from "lucide-react";
 
 import { Header } from "@/components/header";
@@ -48,20 +51,41 @@ import { useToast } from "@/hooks/use-toast";
 import {
   getSalles,
   getCirconstances,
+  getSalleCreneaux,
   checkDisponibilite,
   createReservation,
 } from "@/lib/api";
 import {
+  CRENEAUX_POLL_INTERVAL,
+  CRENEAUX_POLL_FAST_INTERVAL,
+  buildHourSlots,
+  getDisabledDurations,
+  getDisabledHours,
+  getUnavailableDates,
+} from "@/lib/creneaux";
+import { useCreneauxWebSocket } from "@/hooks/use-creneaux-websocket";
+import { useSlotHold } from "@/hooks/use-slot-hold";
+import { getBookingSessionId } from "@/lib/booking-session";
+import { getPublicErrorMessage } from "@/lib/errors";
+import {
   cn,
   formatPrice,
   formatDuration,
+  formatPhoneDisplay,
   parsePhoneNumber,
+  salleImageSrc,
 } from "@/lib/utils";
-import type { Salle, CreateReservationPayload } from "@/types";
+import type { Salle, CreateReservationPayload, CreneauOccupe } from "@/types";
+import { IntlPhoneInput } from "@/components/intl-phone-input";
 import { SalleSelector } from "@/components/salle-selector";
 import { CirconstanceSelector } from "@/components/circonstance-selector";
 import { TimeSelector, DurationSelector } from "@/components/time-selector";
 import { PersonSelector } from "@/components/person-selector";
+import {
+  PhoneVerification,
+  getStoredVerification,
+  type BookingVerification,
+} from "@/components/phone-verification";
 
 const formSchema = z.object({
   prenoms: z.string().min(2, "Le prénom doit contenir au moins 2 caractères"),
@@ -80,17 +104,6 @@ const formSchema = z.object({
 
 type FormValues = z.infer<typeof formSchema>;
 
-const HEURES = [
-  "15:00",
-  "16:00",
-  "17:00",
-  "18:00",
-  "19:00",
-  "20:00",
-  "21:00",
-  "22:00",
-];
-
 const DUREES = [
   { value: "1", label: "1h" },
   { value: "2", label: "2h" },
@@ -99,18 +112,31 @@ const DUREES = [
   { value: "5", label: "5h" },
 ];
 
+const DUREE_VALUES = DUREES.map((d) => d.value);
+const EMPTY_SALLES: Salle[] = [];
+const EMPTY_CRENEAUX: CreneauOccupe[] = [];
+const EMPTY_HORAIRES: Record<
+  number,
+  { heure_ouverture: number; heure_fermeture: number }
+> = {};
+const EMPTY_UNAVAILABLE_DATES = new Set<string>();
+
 export default function ReservationPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const queryClient = useQueryClient();
   const { toast } = useToast();
   const [step, setStep] = useState(1);
+  const [verification, setVerification] = useState<BookingVerification | null>(null);
   const [selectedSalle, setSelectedSalle] = useState<Salle | null>(null);
-  const [isCheckingDispo, setIsCheckingDispo] = useState(false);
-  const [dispoResult, setDispoResult] = useState<{
-    disponible: boolean;
-    montant_total: number;
-    duree_heures: number;
-  } | null>(null);
+  const slotLostNotified = useRef(false);
+  const prevSalleIdRef = useRef<string>("");
+  const bookingSessionId = useMemo(() => getBookingSessionId(), []);
+
+  useEffect(() => {
+    const stored = getStoredVerification();
+    if (stored) setVerification(stored);
+  }, []);
 
   const {
     register,
@@ -142,6 +168,11 @@ export default function ReservationPage() {
   const watchCountryCode = watch("countryCode");
   const watchDemandeParticuliere = watch("demande_particuliere");
 
+  const verifiedPhone =
+    verification?.phone && verification.verification_token !== "bypass"
+      ? verification.phone
+      : undefined;
+
   // Queries
   const { data: sallesData, isLoading: isLoadingSalles } = useQuery({
     queryKey: ["salles"],
@@ -153,58 +184,263 @@ export default function ReservationPage() {
     queryFn: getCirconstances,
   });
 
-  const salles = sallesData?.data?.salles || [];
+  const salles = useMemo(
+    () => sallesData?.data?.salles ?? EMPTY_SALLES,
+    [sallesData]
+  );
   const circonstances = circonstancesData?.data?.circonstances || [];
+
+  const salleId = watchSalleId ? parseInt(watchSalleId) : null;
+  const dateStr = watchDate ? format(watchDate, "yyyy-MM-dd") : null;
+  const slotReady = !!(salleId && watchDate && watchHeureDebut && watchDuree);
+  const minDate = useMemo(() => startOfDay(addDays(new Date(), 1)), []);
+  const calendrierEndDate = useMemo(() => addDays(minDate, 30), [minDate]);
+  const calendrierDebutStr = format(minDate, "yyyy-MM-dd");
+  const calendrierFinStr = format(calendrierEndDate, "yyyy-MM-dd");
+
+  const handleCreneauxUpdated = useCallback(() => {
+    if (!salleId) return;
+    queryClient.invalidateQueries({ queryKey: ["creneaux", salleId] });
+    queryClient.invalidateQueries({ queryKey: ["creneaux-calendrier", salleId] });
+    queryClient.invalidateQueries({ queryKey: ["disponibilite", salleId] });
+  }, [queryClient, salleId]);
+
+  const { connected: wsConnected } = useCreneauxWebSocket(salleId, handleCreneauxUpdated);
+  const pollInterval = wsConnected ? CRENEAUX_POLL_INTERVAL : CRENEAUX_POLL_FAST_INTERVAL;
+
+  const slotDates = useMemo(() => {
+    if (!watchDate || !watchHeureDebut || !watchDuree) return null;
+    const [heures, minutes] = watchHeureDebut.split(":").map(Number);
+    const dateDebut = setMinutes(setHours(watchDate, heures), minutes);
+    const dateFin = addHours(dateDebut, parseInt(watchDuree));
+    return { dateDebut, dateFin };
+  }, [watchDate, watchHeureDebut, watchDuree]);
+
+  const { held: slotHeld, holdError } = useSlotHold(
+    salleId,
+    slotReady && slotDates ? slotDates : null
+  );
 
   // Set selected salle when salle_id changes
   useEffect(() => {
-    if (watchSalleId && salles.length > 0) {
-      const salle = salles.find((s) => s.id === parseInt(watchSalleId));
-      setSelectedSalle(salle || null);
-      setDispoResult(null);
-      // Reset nb_personnes when salle changes
-      if (salle) {
-        setValue("nb_personnes", salle.capacite_min.toString());
-      }
+    if (!watchSalleId || salles.length === 0) return;
+    if (prevSalleIdRef.current === watchSalleId) return;
+
+    prevSalleIdRef.current = watchSalleId;
+    const salle = salles.find((s) => s.id === parseInt(watchSalleId));
+    setSelectedSalle(salle || null);
+    if (watchHeureDebut) setValue("heure_debut", "");
+    if (salle) {
+      setValue("nb_personnes", salle.capacite_min.toString());
     }
-  }, [watchSalleId, salles, setValue]);
+  }, [watchSalleId, watchHeureDebut, salles, setValue]);
 
-  // Check disponibilité when all required fields are set
+  // Calendrier : dates avec au moins un créneau libre sur 30 jours
+  const { data: calendrierData, isLoading: isLoadingCalendrier } = useQuery({
+    queryKey: ["creneaux-calendrier", salleId, calendrierDebutStr],
+    queryFn: async () => {
+      const result = await getSalleCreneaux(
+        salleId!,
+        calendrierDebutStr,
+        calendrierFinStr,
+        bookingSessionId
+      );
+      if (!result.success || !result.data) {
+        throw new Error("Impossible de charger le calendrier.");
+      }
+      return result.data;
+    },
+    enabled: !!salleId,
+    refetchInterval: pollInterval,
+    refetchIntervalInBackground: true,
+    refetchOnWindowFocus: true,
+    staleTime: 0,
+  });
+
+  const unavailableDates = useMemo(() => {
+    if (!calendrierData) return EMPTY_UNAVAILABLE_DATES;
+    return getUnavailableDates(
+      minDate,
+      calendrierEndDate,
+      calendrierData.creneaux_occupes,
+      calendrierData.horaires_ouverture,
+      DUREE_VALUES
+    );
+  }, [calendrierData, minDate, calendrierEndDate]);
+
+  const isCalendarDateDisabled = useCallback(
+    (date: Date) => {
+      if (date < minDate) return true;
+      return unavailableDates.has(format(date, "yyyy-MM-dd"));
+    },
+    [minDate, unavailableDates]
+  );
+
+  // Créneaux occupés — rafraîchissement temps réel (réservations, annulations, validations)
+  const {
+    data: creneauxData,
+    isFetching: isFetchingCreneaux,
+    dataUpdatedAt: creneauxUpdatedAt,
+  } = useQuery({
+    queryKey: ["creneaux", salleId, dateStr],
+    queryFn: async () => {
+      const result = await getSalleCreneaux(
+        salleId!,
+        dateStr!,
+        dateStr!,
+        bookingSessionId
+      );
+      if (!result.success || !result.data) {
+        throw new Error("Impossible de charger les créneaux.");
+      }
+      return result.data;
+    },
+    enabled: !!(salleId && dateStr),
+    refetchInterval: pollInterval,
+    refetchIntervalInBackground: true,
+    refetchOnWindowFocus: true,
+    staleTime: 0,
+  });
+
+  const horaires = creneauxData?.horaires_ouverture ?? EMPTY_HORAIRES;
+  const creneauxOccupes = creneauxData?.creneaux_occupes ?? EMPTY_CRENEAUX;
+
+  const availableHours = useMemo(() => {
+    if (!watchDate) return [];
+    return buildHourSlots(horaires, watchDate);
+  }, [watchDate, horaires]);
+
+  const disabledHours = useMemo(() => {
+    if (!watchDate || availableHours.length === 0) return [];
+    return getDisabledHours(
+      watchDate,
+      creneauxOccupes,
+      horaires,
+      availableHours,
+      DUREE_VALUES
+    );
+  }, [watchDate, creneauxOccupes, horaires, availableHours]);
+
+  const disabledDurations = useMemo(() => {
+    if (!watchDate || !watchHeureDebut) return DUREE_VALUES;
+    return getDisabledDurations(
+      watchDate,
+      watchHeureDebut,
+      DUREE_VALUES,
+      creneauxOccupes,
+      horaires
+    );
+  }, [watchDate, watchHeureDebut, creneauxOccupes, horaires]);
+
+  const disabledHoursKey = disabledHours.join(",");
+  const availableHoursKey = availableHours.join(",");
+  const disabledDurationsKey = disabledDurations.join(",");
+
   useEffect(() => {
-    const checkDispo = async () => {
-      if (!watchSalleId || !watchDate || !watchHeureDebut || !watchDuree) {
-        setDispoResult(null);
-        return;
+    if (!watchDate) {
+      if (watchHeureDebut) setValue("heure_debut", "");
+      return;
+    }
+    if (availableHours.length === 0) {
+      if (watchHeureDebut) setValue("heure_debut", "");
+      return;
+    }
+    if (watchHeureDebut && disabledHours.includes(watchHeureDebut)) {
+      setValue("heure_debut", "");
+      if (!slotLostNotified.current) {
+        slotLostNotified.current = true;
+        toast({
+          variant: "destructive",
+          title: "Créneau indisponible",
+          description: "Cet horaire vient d'être réservé. Choisissez un autre créneau.",
+        });
       }
+    } else if (watchHeureDebut && !availableHours.includes(watchHeureDebut)) {
+      setValue("heure_debut", "");
+    } else {
+      slotLostNotified.current = false;
+    }
+  }, [watchDate, watchHeureDebut, disabledHoursKey, availableHoursKey, setValue, toast]);
 
-      setIsCheckingDispo(true);
-      try {
-        const [heures, minutes] = watchHeureDebut.split(":").map(Number);
-        const dateDebut = setMinutes(setHours(watchDate, heures), minutes);
-        const dateFin = addHours(dateDebut, parseInt(watchDuree));
+  useEffect(() => {
+    if (!watchHeureDebut || !watchDuree) return;
+    if (!disabledDurations.includes(watchDuree)) return;
 
-        const result = await checkDisponibilite(
-          parseInt(watchSalleId),
-          dateDebut.toISOString(),
-          dateFin.toISOString()
-        );
+    const firstAvailable = DUREE_VALUES.find((d) => !disabledDurations.includes(d));
+    if (firstAvailable && firstAvailable !== watchDuree) {
+      setValue("duree", firstAvailable);
+    }
+  }, [watchDuree, watchHeureDebut, disabledDurationsKey, disabledDurations, setValue]);
 
-        if (result.success && result.data) {
-          setDispoResult({
-            disponible: result.data.disponible,
-            montant_total: result.data.creneau.montant_total,
-            duree_heures: result.data.creneau.duree_heures,
-          });
-        }
-      } catch (error) {
-        console.error("Error checking disponibilité:", error);
-      } finally {
-        setIsCheckingDispo(false);
+  useEffect(() => {
+    if (!holdError || !watchHeureDebut) return;
+    setValue("heure_debut", "");
+    toast({
+      variant: "destructive",
+      title: "Créneau pris par un autre client",
+      description: holdError,
+    });
+  }, [holdError, watchHeureDebut, setValue, toast]);
+
+  // Vérification serveur du créneau sélectionné — polling temps réel
+  const {
+    data: dispoData,
+    isFetching: isCheckingDispo,
+    isLoading: isLoadingDispo,
+  } = useQuery({
+    queryKey: [
+      "disponibilite",
+      salleId,
+      slotDates?.dateDebut.toISOString(),
+      slotDates?.dateFin.toISOString(),
+    ],
+    queryFn: async () => {
+      const result = await checkDisponibilite(
+        salleId!,
+        slotDates!.dateDebut.toISOString(),
+        slotDates!.dateFin.toISOString(),
+        bookingSessionId
+      );
+      if (!result.success || !result.data) {
+        throw new Error("Vérification de disponibilité impossible.");
       }
-    };
+      return result.data;
+    },
+    enabled: slotReady,
+    refetchInterval: pollInterval,
+    refetchIntervalInBackground: true,
+    refetchOnWindowFocus: true,
+    staleTime: 0,
+  });
 
-    checkDispo();
-  }, [watchSalleId, watchDate, watchHeureDebut, watchDuree]);
+  const dispoResult = dispoData
+    ? {
+        disponible: dispoData.disponible,
+        montant_total: dispoData.creneau.montant_total,
+        duree_heures: dispoData.creneau.duree_heures,
+      }
+    : null;
+
+  const wasAvailableRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    if (dispoResult === null) {
+      wasAvailableRef.current = null;
+      return;
+    }
+    if (
+      wasAvailableRef.current === true &&
+      dispoResult.disponible === false &&
+      slotReady
+    ) {
+      toast({
+        variant: "destructive",
+        title: "Créneau plus disponible",
+        description:
+          "Quelqu'un vient de réserver ce créneau. Revenez à l'étape précédente pour en choisir un autre.",
+      });
+    }
+    wasAvailableRef.current = dispoResult.disponible;
+  }, [dispoResult, slotReady, toast]);
 
   // Create reservation mutation
   const createMutation = useMutation({
@@ -213,10 +449,17 @@ export default function ReservationPage() {
       if (data.success && data.data) {
         router.push(`/confirmation?ref=${data.data.reservation.reference}`);
       } else {
+        if (data.error?.code === "CONFLICT") {
+          queryClient.invalidateQueries({ queryKey: ["creneaux", salleId] });
+          queryClient.invalidateQueries({ queryKey: ["disponibilite", salleId] });
+        }
         toast({
           variant: "destructive",
           title: "Erreur",
-          description: data.error?.message || "Une erreur est survenue",
+          description: getPublicErrorMessage(
+            data.error,
+            "Impossible de finaliser la réservation. Réessayez."
+          ),
         });
       }
     },
@@ -243,7 +486,9 @@ export default function ReservationPage() {
     const dateDebut = setMinutes(setHours(data.date, heures), minutes);
     const dateFin = addHours(dateDebut, parseInt(data.duree));
 
-    const fullPhone = `${data.countryCode}${data.telephone.replace(/^0+/, "")}`;
+    const fullPhone = parsePhoneNumber(
+      `${data.countryCode}${data.telephone.replace(/[\s\-.()]/g, "").replace(/^0+/, "")}`
+    );
 
     const payload: CreateReservationPayload = {
       salle_id: parseInt(data.salle_id),
@@ -251,7 +496,7 @@ export default function ReservationPage() {
         prenoms: data.prenoms,
         nom: data.nom,
         email: data.email,
-        telephone: parsePhoneNumber(fullPhone),
+        telephone: fullPhone,
       },
       date_debut: dateDebut.toISOString(),
       date_fin: dateFin.toISOString(),
@@ -260,6 +505,8 @@ export default function ReservationPage() {
         ? parseInt(data.circonstance_id)
         : undefined,
       demande_particuliere: data.demande_particuliere,
+      session_id: bookingSessionId,
+      verification_token: verification?.verification_token,
     };
 
     createMutation.mutate(payload);
@@ -267,12 +514,16 @@ export default function ReservationPage() {
 
   const canProceed = () => {
     if (step === 1) {
-      return selectedSalle && dispoResult?.disponible && watchNbPersonnes;
+      return (
+        selectedSalle &&
+        dispoResult?.disponible &&
+        slotHeld &&
+        !holdError &&
+        watchNbPersonnes
+      );
     }
     return true;
   };
-
-  const minDate = addDays(new Date(), 1);
 
   const steps = [
     { number: 1, label: "Salle & Créneau" },
@@ -285,6 +536,35 @@ export default function ReservationPage() {
 
       <main className="flex-1 container py-8">
         <div className="max-w-4xl mx-auto">
+          {!verification ? (
+            <div className="space-y-6">
+              <Card className="border-green-200 bg-green-50/40">
+                <CardContent className="flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex items-start gap-3">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-green-100 text-green-700">
+                      <MessageCircle className="h-5 w-5" />
+                    </div>
+                    <div>
+                      <p className="font-semibold text-green-900">
+                        Préférez WhatsApp ?
+                      </p>
+                      <p className="mt-1 text-sm text-green-900/80">
+                        Scannez le QR code, puis envoyez{" "}
+                        <strong>RESERVER</strong>, <strong>MENU</strong> ou{" "}
+                        <em>Je souhaite faire une réservation</em> pour démarrer
+                        avec notre assistant.
+                      </p>
+                    </div>
+                  </div>
+                  <Button asChild className="shrink-0 bg-green-600 hover:bg-green-700">
+                    <Link href="/reservation/whatsapp">Réserver via WhatsApp</Link>
+                  </Button>
+                </CardContent>
+              </Card>
+              <PhoneVerification onVerified={setVerification} />
+            </div>
+          ) : (
+          <>
           {/* Progress Steps */}
           <div className="flex items-center justify-center mb-8">
             <div className="flex items-center">
@@ -403,14 +683,41 @@ export default function ReservationPage() {
                           <Clock className="h-5 w-5 text-primary" />
                           Date et horaire
                         </CardTitle>
-                        <CardDescription>
-                          Réservation minimum 24h à l&apos;avance
+                        <CardDescription className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                          <span>Réservation minimum 24h à l&apos;avance</span>
+                          {salleId && (
+                            <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                              <span
+                                className={cn(
+                                  "h-2 w-2 rounded-full",
+                                  wsConnected
+                                    ? "bg-green-500"
+                                    : isFetchingCreneaux
+                                      ? "bg-amber-500 animate-pulse"
+                                      : "bg-amber-500"
+                                )}
+                              />
+                              <Radio className="h-3 w-3" />
+                              {wsConnected ? "WebSocket sécurisé actif" : "Synchronisation en cours…"}
+                              {creneauxUpdatedAt > 0 && (
+                                <span className="opacity-70">
+                                  · {format(new Date(creneauxUpdatedAt), "HH:mm:ss")}
+                                </span>
+                              )}
+                            </span>
+                          )}
                         </CardDescription>
                       </CardHeader>
                       <CardContent className="space-y-6">
                         {/* Date */}
                         <div className="space-y-3">
                           <Label className="text-base font-medium">Date</Label>
+                          {isLoadingCalendrier && (
+                            <p className="text-xs text-muted-foreground flex items-center gap-2">
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                              Analyse des dates avec horaires disponibles…
+                            </p>
+                          )}
                           <Popover>
                             <PopoverTrigger asChild>
                               <Button
@@ -440,7 +747,7 @@ export default function ReservationPage() {
                                 onSelect={(date) =>
                                   date && setValue("date", date)
                                 }
-                                disabled={(date) => date < minDate}
+                                disabled={isCalendarDateDisabled}
                                 initialFocus
                               />
                             </PopoverContent>
@@ -457,11 +764,22 @@ export default function ReservationPage() {
                           <Label className="text-base font-medium">
                             Heure de début
                           </Label>
-                          <TimeSelector
-                            options={HEURES}
-                            value={watchHeureDebut}
-                            onChange={(value) => setValue("heure_debut", value)}
-                          />
+                          {!watchDate ? (
+                            <p className="text-sm text-muted-foreground p-4 bg-muted/50 rounded-lg">
+                              Sélectionnez une date pour voir les horaires disponibles.
+                            </p>
+                          ) : availableHours.length === 0 ? (
+                            <p className="text-sm text-destructive p-4 bg-red-50 border border-red-200 rounded-lg">
+                              La salle est fermée ce jour-là. Choisissez une autre date.
+                            </p>
+                          ) : (
+                            <TimeSelector
+                              options={availableHours}
+                              value={watchHeureDebut}
+                              onChange={(value) => setValue("heure_debut", value)}
+                              disabled={disabledHours}
+                            />
+                          )}
                           {errors.heure_debut && (
                             <p className="text-sm text-destructive">
                               {errors.heure_debut.message}
@@ -477,6 +795,7 @@ export default function ReservationPage() {
                             value={watchDuree}
                             onChange={(value) => setValue("duree", value)}
                             tarifHoraire={selectedSalle.tarif_horaire}
+                            disabled={watchHeureDebut ? disabledDurations : DUREE_VALUES}
                           />
                           {errors.duree && (
                             <p className="text-sm text-destructive">
@@ -486,14 +805,14 @@ export default function ReservationPage() {
                         </div>
 
                         {/* Disponibilité */}
-                        {isCheckingDispo && (
+                        {slotReady && (isLoadingDispo || isCheckingDispo) && !dispoResult && (
                           <div className="flex items-center gap-2 text-muted-foreground p-4 bg-muted/50 rounded-lg">
                             <Loader2 className="h-5 w-5 animate-spin" />
                             <span>Vérification de la disponibilité...</span>
                           </div>
                         )}
 
-                        {dispoResult && !isCheckingDispo && (
+                        {dispoResult && slotReady && (
                           <div
                             className={cn(
                               "p-5 rounded-xl flex items-start gap-4",
@@ -524,13 +843,32 @@ export default function ReservationPage() {
                                       {formatPrice(dispoResult.montant_total)}
                                     </span>
                                   </p>
+                                  {slotHeld ? (
+                                    <p className="text-xs text-green-700 mt-1">
+                                      Verrouillé pour vous : les autres clients ne peuvent pas
+                                      réserver ce créneau pendant 5 min.
+                                    </p>
+                                  ) : (
+                                    <p className="text-xs text-green-700 mt-1 flex items-center gap-1">
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                      Verrouillage anti-concurrence…
+                                    </p>
+                                  )}
                                 </>
                               ) : (
-                                <p className="font-semibold text-red-800">
-                                  Ce créneau n&apos;est pas disponible
-                                </p>
+                                <>
+                                  <p className="font-semibold text-red-800">
+                                    Ce créneau n&apos;est pas disponible
+                                  </p>
+                                  <p className="text-sm text-red-700 mt-1">
+                                    Les horaires se mettent à jour automatiquement.
+                                  </p>
+                                </>
                               )}
                             </div>
+                            {isCheckingDispo && (
+                              <Loader2 className="h-5 w-5 animate-spin text-muted-foreground flex-shrink-0" />
+                            )}
                           </div>
                         )}
                       </CardContent>
@@ -607,31 +945,23 @@ export default function ReservationPage() {
                       <Label htmlFor="telephone" className="text-base">
                         Téléphone *
                       </Label>
-                      <div className="flex gap-2">
-                        <select
-                          className="h-12 px-3 rounded-md border border-input bg-background text-sm focus:outline-none focus:ring-2 focus:ring-ring"
-                          {...register("countryCode")}
-                        >
-                          <option value="+228">🇹🇬 +228</option>
-                          <option value="+229">🇧🇯 +229</option>
-                          <option value="+233">🇬🇭 +233</option>
-                          <option value="+234">🇳🇬 +234</option>
-                          <option value="+225">🇨🇮 +225</option>
-                          <option value="+221">🇸🇳 +221</option>
-                          <option value="+226">🇧🇫 +226</option>
-                          <option value="+223">🇲🇱 +223</option>
-                          <option value="+227">🇳🇪 +227</option>
-                          <option value="+33">🇫🇷 +33</option>
-                          <option value="+1">🇺🇸 +1</option>
-                        </select>
-                        <Input
-                          id="telephone"
-                          type="tel"
-                          placeholder="90 00 00 00"
-                          className="h-12 flex-1"
-                          {...register("telephone")}
-                        />
-                      </div>
+                      <IntlPhoneInput
+                        id="telephone"
+                        value={verifiedPhone}
+                        invalid={!!errors.telephone}
+                        onChange={(phone) => {
+                          setValue("countryCode", phone.dialCode ? `+${phone.dialCode}` : "+228", {
+                            shouldValidate: true,
+                          });
+                          setValue(
+                            "telephone",
+                            phone.nationalNumber.replace(/[\s\-.()]/g, ""),
+                            { shouldValidate: true }
+                          );
+                        }}
+                      />
+                      <input type="hidden" {...register("countryCode")} />
+                      <input type="hidden" {...register("telephone")} />
                       {errors.telephone && (
                         <p className="text-sm text-destructive">
                           {errors.telephone.message}
@@ -699,10 +1029,10 @@ export default function ReservationPage() {
                       </h3>
                       <div className="flex flex-col sm:flex-row gap-4">
                         <div className="flex gap-4 flex-1">
-                          {selectedSalle?.image_principale ? (
+                          {salleImageSrc(selectedSalle?.image_principale, selectedSalle?.image_mimetype) ? (
                             <img
-                              src={`data:image/png;base64,${selectedSalle.image_principale}`}
-                              alt={selectedSalle.name}
+                              src={salleImageSrc(selectedSalle?.image_principale, selectedSalle?.image_mimetype)!}
+                              alt={selectedSalle?.name ?? "Salle"}
                               className="w-20 h-20 sm:w-24 sm:h-24 rounded-xl object-cover shadow-md flex-shrink-0"
                             />
                           ) : (
@@ -724,7 +1054,7 @@ export default function ReservationPage() {
                                   key={index}
                                   className="px-2 py-0.5 rounded-full text-xs bg-primary/10 text-primary"
                                 >
-                                  {equip.name}
+                                  {equip.type}
                                 </span>
                               ))}
                             </div>
@@ -816,7 +1146,11 @@ export default function ReservationPage() {
                           </div>
                           <div className="min-w-0">
                             <p className="text-xs text-muted-foreground uppercase">Téléphone</p>
-                            <p className="font-semibold text-foreground text-sm">{watchCountryCode} {watchTelephone}</p>
+                            <p className="font-semibold text-foreground text-sm">
+                              {formatPhoneDisplay(
+                                `${watchCountryCode}${watchTelephone.replace(/^0+/, "")}`
+                              )}
+                            </p>
                           </div>
                         </div>
                         {circonstances.find(c => c.id.toString() === watchCirconstanceId) && (
@@ -916,7 +1250,12 @@ export default function ReservationPage() {
                 <Button
                   type="submit"
                   size="lg"
-                  disabled={createMutation.isPending || !dispoResult?.disponible}
+                  disabled={
+                    createMutation.isPending ||
+                    !dispoResult?.disponible ||
+                    !slotHeld ||
+                    !!holdError
+                  }
                   className="min-w-[200px]"
                 >
                   {createMutation.isPending ? (
@@ -934,6 +1273,8 @@ export default function ReservationPage() {
               )}
             </div>
           </form>
+          </>
+          )}
         </div>
       </main>
 

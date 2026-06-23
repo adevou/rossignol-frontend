@@ -1,7 +1,6 @@
 "use client";
 
-import { cn } from "@/lib/utils";
-import { formatPrice } from "@/lib/utils";
+import { cn, formatPrice, salleImageSrc } from "@/lib/utils";
 import { Check, Users, Mic, Tv, Snowflake, Tablet } from "lucide-react";
 import type { Salle } from "@/types";
 
@@ -53,9 +52,9 @@ export function SalleSelector({
                   : "bg-gradient-to-br from-primary/10 to-secondary/10"
               )}
             >
-              {salle.image_principale ? (
+              {salleImageSrc(salle.image_principale, salle.image_mimetype) ? (
                 <img
-                  src={`data:image/png;base64,${salle.image_principale}`}
+                  src={salleImageSrc(salle.image_principale, salle.image_mimetype)!}
                   alt={salle.name}
                   className={cn(
                     "w-full h-full object-cover transition-opacity",

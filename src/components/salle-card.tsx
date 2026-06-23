@@ -3,7 +3,7 @@
 import { Card, CardContent, CardFooter } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Users, Tv, Mic, Snowflake, Tablet } from "lucide-react";
-import { formatPrice } from "@/lib/utils";
+import { formatPrice, salleImageSrc } from "@/lib/utils";
 import type { Salle } from "@/types";
 import Link from "next/link";
 
@@ -22,9 +22,9 @@ export function SalleCard({ salle }: SalleCardProps) {
   return (
     <Card className="overflow-hidden card-hover">
       <div className="relative h-48 bg-gradient-to-br from-primary/20 to-secondary/20">
-        {salle.image_principale ? (
+        {salleImageSrc(salle.image_principale, salle.image_mimetype) ? (
           <img
-            src={`data:image/png;base64,${salle.image_principale}`}
+            src={salleImageSrc(salle.image_principale, salle.image_mimetype)!}
             alt={salle.name}
             className="w-full h-full object-cover"
           />

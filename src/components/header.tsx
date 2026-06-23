@@ -3,7 +3,7 @@
 import Link from "next/link";
 import Image from "next/image";
 import { Button } from "@/components/ui/button";
-import { Home, MapPin, Calendar } from "lucide-react";
+import { Home, MapPin, Calendar, MessageCircle } from "lucide-react";
 
 export function Header() {
   return (
@@ -34,6 +34,12 @@ export function Header() {
             <MapPin className="h-4 w-4" />
             <span className="hidden sm:inline">Contact</span>
           </Link>
+          <Button asChild size="sm" variant="outline" className="hidden md:inline-flex">
+            <Link href="/reservation/whatsapp" className="flex items-center gap-1.5">
+              <MessageCircle className="h-4 w-4 text-green-600" />
+              <span>WhatsApp</span>
+            </Link>
+          </Button>
           <Button asChild size="sm" className="bg-gradient-to-r from-primary via-secondary to-accent hover:opacity-90">
             <Link href="/reservation" className="flex items-center gap-1.5">
               <Calendar className="h-4 w-4" />

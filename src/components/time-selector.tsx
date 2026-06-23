@@ -57,6 +57,7 @@ interface DurationSelectorProps {
   onChange: (value: string) => void;
   className?: string;
   tarifHoraire?: number;
+  disabled?: string[];
 }
 
 export function DurationSelector({
@@ -65,6 +66,7 @@ export function DurationSelector({
   onChange,
   className,
   tarifHoraire,
+  disabled = [],
 }: DurationSelectorProps) {
   const formatPrice = (amount: number) =>
     new Intl.NumberFormat("fr-FR").format(amount) + " F";
@@ -73,6 +75,7 @@ export function DurationSelector({
     <div className={cn("grid grid-cols-5 gap-2", className)}>
       {options.map((option) => {
         const isSelected = value === option.value;
+        const isDisabled = disabled.includes(option.value);
         const price = tarifHoraire
           ? tarifHoraire * parseInt(option.value)
           : option.price;
@@ -81,14 +84,16 @@ export function DurationSelector({
           <button
             key={option.value}
             type="button"
-            onClick={() => onChange(option.value)}
+            onClick={() => !isDisabled && onChange(option.value)}
+            disabled={isDisabled}
             className={cn(
               "relative flex flex-col items-center py-3 px-2 rounded-xl border-2 transition-all duration-200",
               "hover:border-primary/50 hover:bg-primary/5 hover:shadow-md",
               "focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2",
               isSelected
                 ? "border-primary bg-primary/10 shadow-md"
-                : "border-muted bg-background"
+                : "border-muted bg-background",
+              isDisabled && "opacity-40 cursor-not-allowed hover:border-muted hover:bg-background hover:shadow-none"
             )}
           >
             {isSelected && (
